@@ -8,42 +8,17 @@ const { escapeHtml } = require('../lib/escapeHtml');
 const { isValidId, normalizeEmail } = require('../lib/validate');
 const { requireAdmin, requireAuth } = require('../lib/auth');
 const { logAdminAction } = require('../lib/auditLog');
-const { getMeetingLink } = require('../lib/tutors');
 const { refundBooking } = require('../lib/refunds');
-const { trialConsumed } = require('../lib/trialEligibility');
+const { verifyStudentAccess, verifyTutorIdentity } = require('../lib/access');
+const { createLessons } = require('../lib/lessons');
 
 function getStripe() {
   if (!process.env.STRIPE_SECRET_KEY) return null;
   return require('stripe')(process.env.STRIPE_SECRET_KEY);
 }
 
-// SCRUM-13: none of notes/homework/progress/lessons/availability originally
-// checked who was calling — any caller who knew or guessed a studentId could
-// read or write another family's private tutoring data. This resolves
-// whether `caller` is allowed to act on `studentId`: the student's own
-// parent, the tutor actually assigned to them (via a real booking, not a
-// client-supplied tutorName), or an admin.
-async function verifyStudentAccess(caller, studentId) {
-  if (caller.role === 'admin') return true;
-  const students = await dbGet(`/students?id=eq.${studentId}&select=parent_email&limit=1`);
-  const parentEmail = students[0]?.parent_email;
-  if (parentEmail && parentEmail.toLowerCase() === caller.email.toLowerCase()) return true;
-  const callerProfile = await dbGet(`/profiles?id=eq.${caller.id}&select=tutor_name&limit=1`);
-  const myTutorName = callerProfile[0]?.tutor_name;
-  if (!myTutorName) return false;
-  const bookings = await dbGet(
-    `/bookings?student_id=eq.${studentId}&tutor_name=eq.${encodeURIComponent(myTutorName)}&limit=1`
-  );
-  return bookings.length > 0;
-}
-
-// Same idea for endpoints keyed by tutorName instead of studentId (a
-// tutor's own availability, or a tutor creating a lesson for themselves).
-async function verifyTutorIdentity(caller, tutorName) {
-  if (caller.role === 'admin') return true;
-  const callerProfile = await dbGet(`/profiles?id=eq.${caller.id}&select=tutor_name&limit=1`);
-  return callerProfile[0]?.tutor_name === tutorName;
-}
+// verifyStudentAccess / verifyTutorIdentity live in lib/access.js so the
+// assistant (api/assistant.js) enforces the same ownership rules.
 
 // A logged-in student/parent booking their own first lesson from the portal
 // has no `students` row yet (that's normally created by the public booking
@@ -277,6 +252,8 @@ module.exports = async (req, res) => {
   if (resource === 'lessons') {
     if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
     const b = req.body || {};
+    // Field checks first, so a malformed request is a 400 without an auth
+    // round trip — the order this endpoint has always had.
     if (!b.enrolmentId || !b.startTime) {
       return res.status(400).json({ error: 'enrolmentId and startTime required' });
     }
@@ -285,129 +262,8 @@ module.exports = async (req, res) => {
     }
     const caller = await requireAuth(req, res);
     if (!caller) return;
-
-    try {
-      // Fetch the enrolment to validate it exists and is active
-      const enrolments = await dbGet(`/enrolments?id=eq.${b.enrolmentId}&limit=1`);
-      if (!enrolments.length) {
-        return res.status(404).json({ error: 'Enrolment not found' });
-      }
-      const enrolment = enrolments[0];
-      if (enrolment.status !== 'active') {
-        return res.status(409).json({ error: 'Enrolment is not active' });
-      }
-
-      const studentId = enrolment.student_id;
-      const tutorId = enrolment.tutor_id;
-      const subject = enrolment.subject;
-      const ratePence = enrolment.rate_pence;
-
-      // Verify caller access
-      const isTutor = tutorId && caller.role === 'tutor'
-        ? (await dbGet(`/profiles?id=eq.${caller.id}&tutor_id=eq.${tutorId}&limit=1`)).length > 0
-        : false;
-      const isParent = await verifyStudentAccess(caller, studentId);
-
-      if (!isTutor && !isParent) {
-        return res.status(403).json({ error: 'Forbidden' });
-      }
-
-      // Get tutor name for conflict detection and meeting link
-      let tutorName = null;
-      if (tutorId) {
-        const tutors = await dbGet(`/tutors?id=eq.${tutorId}&select=name&limit=1`);
-        tutorName = tutors[0]?.name;
-      }
-
-      const meetingLink = tutorName ? await getMeetingLink(tutorName) : null;
-      const lessonType = b.lessonType || 'gcse';
-
-      // SCRUM-94: refuse a second trial only when the first was actually
-      // taught. Left to the database this lands in the wrong place — the
-      // booking would insert happily and then refuse to be marked delivered,
-      // stranding a tutor who had just taught the lesson.
-      if (lessonType === 'trial') {
-        const { consumed, booking: usedBy } = await trialConsumed(dbGet, studentId);
-        if (consumed) {
-          return res.status(409).json({
-            error: 'This student has already had their free trial lesson.',
-            conflict: true,
-            ...(usedBy?.start_time ? { trialTakenOn: usedBy.start_time } : {}),
-          });
-        }
-      }
-
-      const price = resolvePrice(lessonType, enrolment.level);
-      const created = [];
-      const weeks = b.recurringWeeks && b.recurringWeeks > 1 ? b.recurringWeeks : 1;
-      const start = new Date(b.startTime);
-
-      for (let i = 0; i < weeks; i++) {
-        const slotStart = new Date(start.getTime() + i * 7 * 24 * 60 * 60 * 1000);
-        const slotEnd   = new Date(slotStart.getTime() + (b.durationMins || price.duration) * 60 * 1000);
-
-        // ── Conflict detection (if tutor assigned) ──────────────────────
-        if (tutorName) {
-          const conflicts = await dbGet(
-            `/bookings?tutor_name=eq.${encodeURIComponent(tutorName)}&status=neq.cancelled&start_time=gte.${slotStart.toISOString()}&start_time=lt.${slotEnd.toISOString()}&limit=1`
-          );
-          if (conflicts.length) {
-            if (weeks === 1) {
-              return res.status(409).json({
-                error: `${tutorName} already has a lesson at that time. Please choose a different slot.`,
-                conflict: true,
-                existingLesson: { startTime: conflicts[0].start_time },
-              });
-            }
-            // Skip conflicting week in recurring series
-            created.push({ skipped: true, startTime: slotStart.toISOString(), reason: 'conflict' });
-            continue;
-          }
-        }
-
-        const fee = ratePence || price.amount;
-        const booking = await dbPost('/bookings', {
-          student_id: studentId,
-          enrolment_id: b.enrolmentId,
-          tutor_name: tutorName || null,
-          subject: subject || null,
-          lesson_type: lessonType,
-          start_time: slotStart.toISOString(),
-          duration_mins: b.durationMins || price.duration,
-          fee_pence: fee,
-          status: (!isTutor && fee === 0) ? 'requested' : 'confirmed',
-          payment_status: fee === 0 ? 'free' : 'unbilled',
-          meet_link: meetingLink,
-        });
-        created.push(booking);
-      }
-      const booked = created.filter(c => !c.skipped);
-      const skipped = created.filter(c => c.skipped);
-      return res.status(201).json({
-        success: true,
-        created: booked.length,
-        skipped: skipped.length,
-        bookings: booked,
-        ...(skipped.length ? { note: `${skipped.length} slot(s) skipped due to conflicts` } : {}),
-      });
-    } catch (e) {
-      // The backstop under the check above. Two index names now, because the
-      // rule split in two: one trial actually taught, and one waiting to
-      // happen at a time (SCRUM-94).
-      if (e.message.includes('bookings_one_consumed_trial_per_student')) {
-        return res.status(409).json({
-          error: 'This student has already had their free trial lesson.',
-          conflict: true,
-        });
-      }
-      if (e.message.includes('bookings_one_open_trial_per_student')) {
-        return res.status(409).json({
-          error: 'This student already has a free trial lesson booked.',
-          conflict: true,
-        });
-      }
-      return res.status(500).json({ error: e.message });
-    }
+    const { status, body } = await createLessons(caller, b);
+    return res.status(status).json(body);
   }
 
   // ── CHARGE STUDENT for a booking ─────────────────────────────────────────

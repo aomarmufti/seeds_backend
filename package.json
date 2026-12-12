@@ -8,6 +8,7 @@
     "loadtest:booking-race": "node scripts/load-test-concurrent-booking.js"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
     "nodemailer": "^9.0.3",
     "raw-body": "^2.5.2",
     "stripe": "^14.0.0"
