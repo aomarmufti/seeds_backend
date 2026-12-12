@@ -21,7 +21,7 @@ function mockPackage(pkgName, exportsObj) {
   require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports: exportsObj };
 }
 
-function loadWithMocks(apiRelPath, { db, reminders, cors, pricing, auth, validate, tutors, cal, nodemailer, payments } = {}) {
+function loadWithMocks(apiRelPath, { db, reminders, cors, pricing, auth, validate, tutors, cal, nodemailer, payments, extra } = {}) {
   for (const k of Object.keys(require.cache)) delete require.cache[k];
 
   mockPackage('nodemailer', {
@@ -86,6 +86,9 @@ function loadWithMocks(apiRelPath, { db, reminders, cors, pricing, auth, validat
       ...payments,
     }),
   });
+
+  // Any other module by path, e.g. { 'lib/assistant/client.js': {...} }.
+  for (const [rel, exportsObj] of Object.entries(extra || {})) mockModule(rel, exportsObj);
 
   return require(path.join(backendRoot, apiRelPath));
 }
