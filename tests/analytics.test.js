@@ -67,15 +67,98 @@ test('resource=students requires authentication', async () => {
   assert.equal(res.statusCode, 401);
 });
 
-test('resource=students returns data for any authenticated caller', async () => {
+test('resource=students gives an admin every record', async () => {
+  const paths = [];
   const handler = loadWithMocks('api/analytics.js', {
-    auth: { requireAuth: async () => ({ id: 'tutor-1', role: 'tutor', email: 'tutor@example.com' }) },
-    db: { dbGet: async () => [{ id: 's1', student_name: 'S' }] },
+    db: { dbGet: async (p) => { paths.push(p); return [{ id: 's1', student_name: 'S' }, { id: 's2' }]; } },
   });
   const res = makeRes();
   await handler({ method: 'GET', query: { resource: 'students' } }, res);
   assert.equal(res.statusCode, 200);
-  assert.equal(res.body.length, 1);
+  assert.equal(res.body.length, 2);
+  assert.ok(paths[0].startsWith('/students?select=*'));
+});
+
+// The leak this replaces: every family's row, phone numbers and Stripe ids
+// included, went to any signed-in user and the portal filtered client-side.
+test('resource=students gives a tutor only the families they teach, without phone or Stripe ids', async () => {
+  const paths = [];
+  const handler = loadWithMocks('api/analytics.js', {
+    auth: { requireAuth: async () => ({ id: 'tutor-1', role: 'tutor', email: 'tutor@example.com' }) },
+    db: {
+      dbGet: async (p) => {
+        paths.push(p);
+        if (p.startsWith('/profiles?')) return [{ tutor_id: 'tut-1', tutor_name: 'Ms Tutor' }];
+        if (p.startsWith('/enrolments?')) return [{ student_id: 'enrolled' }];
+        if (p.startsWith('/students?assigned_tutor=')) return [{ id: 'assigned' }];
+        if (p.startsWith('/bookings?')) return [{ student_id: 'booked' }, { student_id: 'enrolled' }];
+        if (p.startsWith('/students?id=in.')) {
+          return [
+            { id: 'enrolled', student_name: 'E', bookings: [{ id: 'b1', tutor_name: 'Ms Tutor' }, { id: 'b2', tutor_name: 'Someone Else' }] },
+            { id: 'assigned', student_name: 'A', bookings: [] },
+            { id: 'booked', student_name: 'B' },
+          ];
+        }
+        return [];
+      },
+    },
+  });
+  const res = makeRes();
+  await handler({ method: 'GET', query: { resource: 'students' } }, res);
+  assert.equal(res.statusCode, 200);
+
+  const fetch = paths.find((p) => p.startsWith('/students?id=in.'));
+  assert.ok(fetch, 'fetches only the scoped ids');
+  for (const id of ['enrolled', 'assigned', 'booked']) assert.ok(fetch.includes(id));
+  assert.ok(!fetch.includes('*'), 'no select=*');
+  assert.ok(!fetch.includes('parent_phone') && !fetch.includes('stripe'), 'no phone or Stripe columns');
+
+  const enrolled = res.body.find((s) => s.id === 'enrolled');
+  assert.deepEqual(enrolled.bookings.map((b) => b.id), ['b1'], "another tutor's lessons are dropped");
+  assert.deepEqual(enrolled.tutor_names, ['Ms Tutor']);
+  assert.deepEqual(res.body.find((s) => s.id === 'assigned').tutor_names, []);
+});
+
+test('resource=students gives a tutor with no students an empty list without fetching students', async () => {
+  const paths = [];
+  const handler = loadWithMocks('api/analytics.js', {
+    auth: { requireAuth: async () => ({ id: 'tutor-1', role: 'tutor', email: 'tutor@example.com' }) },
+    db: {
+      dbGet: async (p) => {
+        paths.push(p);
+        if (p.startsWith('/profiles?')) return [{ tutor_id: 'tut-1', tutor_name: 'Ms Tutor' }];
+        return [];
+      },
+    },
+  });
+  const res = makeRes();
+  await handler({ method: 'GET', query: { resource: 'students' } }, res);
+  assert.deepEqual(res.body, []);
+  assert.ok(!paths.some((p) => p.startsWith('/students?id=in.')));
+});
+
+test('resource=students gives a family only its own record', async () => {
+  const paths = [];
+  const handler = loadWithMocks('api/analytics.js', {
+    auth: { requireAuth: async () => ({ id: 'parent-1', role: 'student', email: 'Parent@Example.com' }) },
+    db: { dbGet: async (p) => { paths.push(p); return [{ id: 'mine' }]; } },
+  });
+  const res = makeRes();
+  await handler({ method: 'GET', query: { resource: 'students' } }, res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(paths.length, 1);
+  assert.ok(paths[0].startsWith('/students?parent_email=eq.parent%40example.com'));
+  assert.ok(!paths[0].includes('*'));
+});
+
+test('resource=students refuses a pending account', async () => {
+  const handler = loadWithMocks('api/analytics.js', {
+    auth: { requireAuth: async () => ({ id: 'p-1', role: 'pending', email: 'new@example.com' }) },
+    db: { dbGet: async () => { throw new Error('must not query'); } },
+  });
+  const res = makeRes();
+  await handler({ method: 'GET', query: { resource: 'students' } }, res);
+  assert.equal(res.statusCode, 403);
 });
 
 test('resource=my-bookings returns only the caller\'s own bookings, scoped by their email', async () => {

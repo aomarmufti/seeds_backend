@@ -8,6 +8,48 @@ const { applyCors } = require('../lib/cors');
 const { dbGet, dbPost, dbPatch } = require('../lib/db');
 const { requireAuth } = require('../lib/auth');
 const { isValidId, normalizeEmail } = require('../lib/validate');
+const { logAdminAction } = require('../lib/auditLog');
+const { ensureStudentRecord } = require('../lib/students');
+
+const LEVELS = ['GCSE', 'A-Level', 'KS3'];
+const STATUSES = ['pending', 'active', 'paused', 'ended'];
+// £0–£500 an hour. Zero is allowed on purpose (a bursary place); anything
+// above this is a typo in pence-vs-pounds, not a price.
+const MAX_RATE_PENCE = 50000;
+
+function validRate(v) {
+  return Number.isInteger(v) && v >= 0 && v <= MAX_RATE_PENCE;
+}
+
+async function tutorById(id) {
+  if (!isValidId(id)) return null;
+  const rows = await dbGet(`/tutors?id=eq.${id}&select=id,name&limit=1`);
+  return rows[0] || null;
+}
+
+// students.assigned_tutor and profiles.assigned_tutor are the older,
+// single-tutor way of saying who teaches a family, and the family portal
+// still reads them. Fill them in when an enrolment gives a family its first
+// tutor; never overwrite one that is already set, because a family with two
+// subjects has two tutors and enrolments are the record of both.
+async function mirrorFirstTutor(studentId, tutorName) {
+  if (!studentId || !tutorName) return;
+  try {
+    const rows = await dbGet(`/students?id=eq.${studentId}&select=parent_email,assigned_tutor&limit=1`);
+    const student = rows[0];
+    if (!student || student.assigned_tutor) return;
+    await dbPatch(`/students?id=eq.${studentId}`, { assigned_tutor: tutorName });
+    if (student.parent_email) {
+      await dbPatch(
+        `/profiles?email=eq.${encodeURIComponent(student.parent_email)}&assigned_tutor=is.null`,
+        { assigned_tutor: tutorName }
+      );
+    }
+  } catch (e) {
+    // The enrolment is the record; this is a convenience copy of it.
+    console.warn('assigned_tutor mirror failed:', e.message);
+  }
+}
 
 module.exports = async (req, res) => {
   if (applyCors(req, res)) return;
@@ -23,7 +65,9 @@ module.exports = async (req, res) => {
     // an enrolment, and a tutor_id is a UUID to everyone but the database —
     // leaving the portals to resolve it means either an extra round trip or,
     // for a family, no way at all: no student-readable endpoint lists tutors.
-    let path = '/enrolments?select=*,tutors(name)&order=created_at.desc';
+    // The student's name is embedded for the same reason: a tutor choosing
+    // which enrolment to book a lesson into needs to see who it is for.
+    let path = '/enrolments?select=*,tutors(name),students(student_name,parent_name,parent_email)&order=created_at.desc';
 
     try {
       if (caller.role === 'admin') {
@@ -43,7 +87,8 @@ module.exports = async (req, res) => {
         // Look up their student record by parent_email
         const student = await dbGet(`/students?parent_email=eq.${encodeURIComponent(normalizeEmail(caller.email))}&select=id&limit=1`);
         const myStudentId = student[0]?.id;
-        if (!myStudentId) return res.status(403).json({ error: 'Student account not set up' });
+        // An approved family with no record yet simply has no enrolments.
+        if (!myStudentId) return res.status(200).json([]);
         path += `&student_id=eq.${myStudentId}`;
       } else {
         return res.status(403).json({ error: 'Unauthorized role' });
@@ -61,8 +106,8 @@ module.exports = async (req, res) => {
     const caller = await requireAuth(req, res);
     if (!caller) return;
 
-    const { subject, level, tutor_id, status, rate_pence } = req.body;
-    let { student_id } = req.body;
+    const { subject, level, tutor_id, status, rate_pence, account_id } = req.body || {};
+    let { student_id } = req.body || {};
 
     // A family asking to study another subject is the one creation a student
     // may make, and it is a request rather than an arrangement: it lands as
@@ -82,26 +127,27 @@ module.exports = async (req, res) => {
           error: 'A subject request can\'t set its own tutor, rate or status — we\'ll arrange those and confirm.',
         });
       }
-      const own = await dbGet(`/students?parent_email=eq.${encodeURIComponent(normalizeEmail(caller.email))}&select=id&limit=1`);
-      if (!own.length) return res.status(403).json({ error: 'Student account not set up' });
-      // Ignore any student_id on the body — a family requests for itself.
-      student_id = own[0].id;
     }
 
     // Validate required fields
-    if (!student_id || !subject || !level) {
-      return res.status(400).json({ error: 'student_id, subject, and level are required' });
+    if (!subject || !String(subject).trim() || !level) {
+      return res.status(400).json({ error: 'subject and level are required' });
     }
-
-    // Validate level
-    if (!['GCSE', 'A-Level', 'KS3'].includes(level)) {
+    if (!LEVELS.includes(level)) {
       return res.status(400).json({ error: 'level must be GCSE, A-Level, or KS3' });
     }
-
-    // Validate status if provided
     const enrolmentStatus = status || 'pending';
-    if (!['pending', 'active', 'paused', 'ended'].includes(enrolmentStatus)) {
+    if (!STATUSES.includes(enrolmentStatus)) {
       return res.status(400).json({ error: 'status must be pending, active, paused, or ended' });
+    }
+    if (rate_pence !== undefined && !validRate(rate_pence)) {
+      return res.status(400).json({ error: `rate_pence must be a whole number of pence between 0 and ${MAX_RATE_PENCE}` });
+    }
+    // An active enrolment is one lessons can be booked into, and a lesson
+    // needs a tutor. Activating with nobody to teach it just moves the
+    // failure to the first booking.
+    if (enrolmentStatus === 'active' && !tutor_id) {
+      return res.status(400).json({ error: 'Choose a tutor before making an enrolment active' });
     }
 
     // Default rate based on level if not provided
@@ -109,6 +155,35 @@ module.exports = async (req, res) => {
     const finalRate = rate_pence !== undefined ? rate_pence : defaultRate;
 
     try {
+      if (isRequest) {
+        // A family requests for itself — any student_id on the body is
+        // ignored. Approved families from before approval created a record
+        // get one now rather than being told their account isn't set up.
+        const profiles = await dbGet(`/profiles?id=eq.${caller.id}&select=full_name&limit=1`);
+        const own = await ensureStudentRecord({ email: caller.email, name: profiles[0]?.full_name });
+        if (!own) return res.status(403).json({ error: 'Student account not set up' });
+        student_id = own.id;
+      } else if (!student_id && account_id) {
+        // Admin picked a family account rather than a student record.
+        if (!isValidId(account_id)) return res.status(400).json({ error: 'Invalid account_id' });
+        const profiles = await dbGet(`/profiles?id=eq.${account_id}&select=email,full_name,role&limit=1`);
+        const profile = profiles[0];
+        if (!profile) return res.status(404).json({ error: 'Account not found' });
+        if (profile.role !== 'student') {
+          return res.status(400).json({ error: 'Only a family account can be enrolled' });
+        }
+        const record = await ensureStudentRecord({ email: profile.email, name: profile.full_name });
+        if (!record) return res.status(400).json({ error: 'That account has no email address' });
+        student_id = record.id;
+      }
+
+      if (!student_id) {
+        return res.status(400).json({ error: 'student_id or account_id is required' });
+      }
+      if (!isValidId(student_id)) {
+        return res.status(400).json({ error: 'Invalid student_id' });
+      }
+
       // Verify student exists
       const student = await dbGet(`/students?id=eq.${student_id}&limit=1`);
       if (!student.length) {
@@ -116,21 +191,31 @@ module.exports = async (req, res) => {
       }
 
       // Verify tutor exists if provided
+      let tutor = null;
       if (tutor_id) {
-        const tutor = await dbGet(`/tutors?id=eq.${tutor_id}&limit=1`);
-        if (!tutor.length) {
+        tutor = await tutorById(tutor_id);
+        if (!tutor) {
           return res.status(404).json({ error: 'Tutor not found' });
         }
       }
 
       const enrolment = await dbPost('/enrolments', {
         student_id,
-        subject,
+        subject: String(subject).trim(),
         level,
         tutor_id: tutor_id || null,
         status: enrolmentStatus,
         rate_pence: finalRate,
       });
+
+      if (!isRequest) {
+        await logAdminAction({
+          actor: caller.email, action: 'create-enrolment', targetType: 'enrolment',
+          targetId: enrolment?.id || null,
+          details: { student_id, subject, level, tutor_id: tutor_id || null, status: enrolmentStatus, rate_pence: finalRate },
+        });
+        if (tutor) await mirrorFirstTutor(student_id, tutor.name);
+      }
 
       return res.status(201).json(enrolment);
     } catch (e) {
@@ -139,13 +224,13 @@ module.exports = async (req, res) => {
   }
 
   // PATCH — update an enrolment
-  // Admin can update: status, tutor_id, rate_pence
-  // Tutors can: flag for reassignment (setting a specific status)
+  // Admin can update: status, tutor_id, rate_pence, level, subject, ended_at
+  // Families can pause or end their own; tutors can't change enrolments.
   if (req.method === 'PATCH') {
     const caller = await requireAuth(req, res);
     if (!caller) return;
 
-    const { id, status, tutor_id, rate_pence, ended_at } = req.body;
+    const { id, status, tutor_id, rate_pence, ended_at, level, subject } = req.body || {};
 
     if (!id) {
       return res.status(400).json({ error: 'id is required' });
@@ -193,10 +278,10 @@ module.exports = async (req, res) => {
       // check that existed. Rate and tutor are commercial facts and are
       // admin's alone; a family may pause or end, and nothing else.
       const WRITABLE = caller.role === 'admin'
-        ? ['status', 'tutor_id', 'rate_pence', 'ended_at']
+        ? ['status', 'tutor_id', 'rate_pence', 'ended_at', 'level', 'subject']
         : ['status'];
 
-      const requested = { status, tutor_id, rate_pence, ended_at };
+      const requested = { status, tutor_id, rate_pence, ended_at, level, subject };
       const refused = Object.keys(requested)
         .filter((k) => requested[k] !== undefined && !WRITABLE.includes(k));
       if (refused.length) {
@@ -209,14 +294,42 @@ module.exports = async (req, res) => {
       for (const field of WRITABLE) {
         if (requested[field] !== undefined) update[field] = requested[field];
       }
+      // The editor sends '' for "no tutor".
+      if (update.tutor_id === '') update.tutor_id = null;
 
-      if (status && !['pending', 'active', 'paused', 'ended'].includes(status)) {
+      if (status && !STATUSES.includes(status)) {
         return res.status(400).json({ error: 'Invalid status' });
+      }
+      if (level !== undefined && !LEVELS.includes(level)) {
+        return res.status(400).json({ error: 'level must be GCSE, A-Level, or KS3' });
+      }
+      if (subject !== undefined) {
+        if (!String(subject || '').trim()) return res.status(400).json({ error: 'subject cannot be empty' });
+        update.subject = String(subject).trim();
+      }
+      if (rate_pence !== undefined && !validRate(rate_pence)) {
+        return res.status(400).json({ error: `rate_pence must be a whole number of pence between 0 and ${MAX_RATE_PENCE}` });
+      }
+      let newTutor = null;
+      if (tutor_id) {
+        newTutor = await tutorById(tutor_id);
+        if (!newTutor) return res.status(404).json({ error: 'Tutor not found' });
+      }
+      // Active means bookable, and a booking needs a tutor — whether this
+      // update activates it or takes the tutor off an active one.
+      const nextStatus = status || current.status;
+      const nextTutor = tutor_id !== undefined ? tutor_id : current.tutor_id;
+      if (nextStatus === 'active' && !nextTutor) {
+        return res.status(400).json({ error: 'Choose a tutor before making an enrolment active' });
       }
 
       // If ending an enrolment, set ended_at automatically if not provided
       if (status === 'ended' && !ended_at) {
         update.ended_at = new Date().toISOString();
+      }
+      // Restarting an ended enrolment: it is no longer ended.
+      if (status && status !== 'ended' && current.ended_at && ended_at === undefined) {
+        update.ended_at = null;
       }
 
       if (Object.keys(update).length === 0) {
@@ -224,6 +337,14 @@ module.exports = async (req, res) => {
       }
 
       const updated = await dbPatch(`/enrolments?id=eq.${id}`, update);
+
+      if (caller.role === 'admin') {
+        await logAdminAction({
+          actor: caller.email, action: 'update-enrolment', targetType: 'enrolment', targetId: id,
+          details: { before: pick(current, Object.keys(update)), after: update },
+        });
+        if (newTutor) await mirrorFirstTutor(current.student_id, newTutor.name);
+      }
 
       return res.status(200).json(updated);
     } catch (e) {
@@ -234,3 +355,9 @@ module.exports = async (req, res) => {
   // Method not allowed
   return res.status(405).json({ error: 'Method not allowed' });
 };
+
+function pick(obj, keys) {
+  const out = {};
+  for (const k of keys) out[k] = obj?.[k] ?? null;
+  return out;
+}
