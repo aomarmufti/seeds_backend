@@ -126,21 +126,38 @@ module.exports = async (req, res) => {
 
   if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
 
-  // ?resource=students is used by the student/tutor portals for their own
-  // data as well as the admin panel, so it stays open to any authenticated
-  // request rather than admin-only (tightening this further needs the
-  // caller's own student/tutor identity threaded through, tracked separately).
-  // The comment above documented that intent, but the requireAuth call
-  // implementing it was missing — every student/parent's name, email,
-  // phone, and Stripe customer id was reachable with zero authentication.
+  // ?resource=students — the student records a caller may see, and no more.
+  //
+  // This used to return every family's row (names, emails, phone numbers,
+  // Stripe customer ids, every booking) to any signed-in user, families
+  // included, and left the portals to filter on the client. Scoping now
+  // happens here:
+  //   admin   — every record, as before.
+  //   tutor   — only families they teach: assigned to them, enrolled with
+  //             them, or booked with them. Contact columns only; no phone,
+  //             no Stripe ids, and only their own bookings.
+  //   student — their own record(s), matched on parent_email.
   if (req.query.resource === 'students') {
     const caller = await requireAuth(req, res);
     if (!caller) return;
     try {
-      const data = await dbGet(
-        '/students?select=*,bookings(id,lesson_type,start_time,tutor_name,status)&order=created_at.desc'
-      );
-      return res.status(200).json(data);
+      if (caller.role === 'admin') {
+        const data = await dbGet(
+          '/students?select=*,bookings(id,lesson_type,start_time,tutor_name,status)&order=created_at.desc'
+        );
+        return res.status(200).json(data);
+      }
+      if (caller.role === 'tutor') {
+        return res.status(200).json(await studentsForTutor(caller));
+      }
+      if (caller.role === 'student') {
+        const data = await dbGet(
+          `/students?parent_email=eq.${encodeURIComponent(normalizeEmail(caller.email))}` +
+          '&select=id,created_at,student_name,parent_name,parent_email,assigned_tutor,bookings(id,lesson_type,start_time,tutor_name,status)'
+        );
+        return res.status(200).json(data);
+      }
+      return res.status(403).json({ error: 'Your account does not have access to student records' });
     } catch (err) {
       return res.status(500).json({ error: err.message });
     }
@@ -159,7 +176,7 @@ module.exports = async (req, res) => {
       const [profiles, students, tutors] = await Promise.all([
         dbGet('/profiles?select=id,email,full_name,role,tutor_name,assigned_tutor,subject,level,created_at&order=created_at.desc'),
         dbGet('/students?select=id,parent_email,parent_name,student_name,bookings(id,status)'),
-        dbGet('/tutors?select=name,email,subjects'),
+        dbGet('/tutors?select=id,name,email,subjects'),
       ]);
       const studentByEmail = new Map(
         students.map(s => [(s.parent_email || '').toLowerCase(), s])
@@ -186,6 +203,7 @@ module.exports = async (req, res) => {
             lessonCount: (student?.bookings || []).filter(b => b.status !== 'cancelled').length,
             // tutor-side
             tutorName: p.tutor_name || null,
+            tutorId: tutor?.id || null,
             subjects: tutor?.subjects || null,
           };
         });
@@ -198,7 +216,7 @@ module.exports = async (req, res) => {
           id: null, email: t.email || null, fullName: t.name, role: 'tutor',
           createdAt: null, studentId: null, studentName: t.name, parentName: null,
           assignedTutor: null, subject: null, level: null, lessonCount: 0,
-          tutorName: t.name, subjects: t.subjects || null, noLogin: true,
+          tutorName: t.name, tutorId: t.id || null, subjects: t.subjects || null, noLogin: true,
         }));
       return res.status(200).json([...accounts, ...unclaimed]);
     } catch (err) {
@@ -463,3 +481,46 @@ module.exports = async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 };
+
+// The families a tutor teaches, by any of the three links that can exist
+// between them: admin assigned the family (students.assigned_tutor), an
+// enrolment names the tutor (enrolments.tutor_id), or they have a booking
+// together (bookings.tutor_name). Enrolment is the newest of the three and
+// the portal's filter didn't know about it, so each row carries
+// `tutor_names` for it to match on.
+async function studentsForTutor(caller) {
+  const profiles = await dbGet(`/profiles?id=eq.${caller.id}&select=tutor_id,tutor_name&limit=1`);
+  const tutorId = profiles[0]?.tutor_id || null;
+  const tutorName = profiles[0]?.tutor_name || null;
+  if (!tutorId && !tutorName) return [];
+
+  const name = tutorName ? encodeURIComponent(tutorName) : null;
+  const [enrolled, assigned, booked] = await Promise.all([
+    tutorId ? dbGet(`/enrolments?tutor_id=eq.${tutorId}&select=student_id`) : [],
+    name ? dbGet(`/students?assigned_tutor=eq.${name}&select=id`) : [],
+    name ? dbGet(`/bookings?tutor_name=eq.${name}&select=student_id`) : [],
+  ]);
+  const enrolledIds = new Set(enrolled.map((e) => e.student_id).filter(Boolean));
+  const ids = [...new Set([
+    ...enrolledIds,
+    ...assigned.map((s) => s.id),
+    ...booked.map((b) => b.student_id),
+  ].filter(Boolean))];
+  if (!ids.length) return [];
+
+  const embed = name ? ',bookings(id,lesson_type,start_time,tutor_name,status,subject)' : '';
+  const embedFilter = name ? `&bookings.tutor_name=eq.${name}` : '';
+  const rows = await dbGet(
+    `/students?id=in.(${ids.join(',')})` +
+    `&select=id,created_at,student_name,parent_name,parent_email,assigned_tutor${embed}` +
+    `${embedFilter}&order=created_at.desc`
+  );
+  return rows.map((r) => ({
+    ...r,
+    // The embed filter already limits these to this tutor; filtering again
+    // here means a PostgREST that ignored it still can't leak another
+    // tutor's lessons.
+    bookings: (r.bookings || []).filter((b) => !tutorName || b.tutor_name === tutorName),
+    tutor_names: enrolledIds.has(r.id) && tutorName ? [tutorName] : [],
+  }));
+}

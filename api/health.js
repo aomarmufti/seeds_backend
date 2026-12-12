@@ -10,11 +10,18 @@ module.exports = async (req, res) => {
 
   const report = { time: new Date().toISOString(), env: {}, database: {}, stripe: {}, email: {} };
 
-  // 1. Environment variables
-  const envVars = ['SUPABASE_URL','SUPABASE_SERVICE_KEY','STRIPE_SECRET_KEY',
-                   'STRIPE_PUBLISHABLE_KEY','RESEND_API_KEY','EMAIL_FROM',
-                   'MEET_LINK_AZEEM','MEET_LINK_SULEIMAN','MEET_LINK_ABDULMOEZ'];
-  envVars.forEach(v => report.env[v] = process.env[v] ? '✓ set' : '✗ MISSING');
+  // 1. Environment variables — the ones the code actually reads. The list
+  // used to include STRIPE_PUBLISHABLE_KEY, which only the frontend uses
+  // (as NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY), and miss the webhook and cron
+  // secrets, without which payments and billing silently stop.
+  const required = ['SUPABASE_URL', 'SUPABASE_SERVICE_KEY', 'SUPABASE_ANON_KEY',
+                    'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'CRON_SECRET',
+                    'RESEND_API_KEY', 'EMAIL_FROM', 'ADMIN_EMAIL', 'FRONTEND_URL',
+                    'CAL_WEBHOOK_SIGNING_SECRET'];
+  const optional = ['ANTHROPIC_API_KEY', 'ALLOWED_ORIGINS',
+                    'MEET_LINK_AZEEM', 'MEET_LINK_SULEIMAN', 'MEET_LINK_ABDULMOEZ'];
+  required.forEach(v => report.env[v] = process.env[v] ? '✓ set' : '✗ MISSING');
+  optional.forEach(v => report.env[v] = process.env[v] ? '✓ set' : '– not set (optional)');
 
   // 2. Database tables
   const tables = ['students','bookings','payouts','leads','profiles',
@@ -81,6 +88,20 @@ module.exports = async (req, res) => {
   } catch (e) {
     report.stats = { error: e.message };
   }
+
+  // 7. Ready to take real money? Each line is something that has to be true
+  // before the first real family is charged (docs/STRIPE-LIVE-RUNBOOK.md).
+  // Reported, not counted as a problem: a staging deployment is meant to be
+  // in test mode.
+  const key = process.env.STRIPE_SECRET_KEY || '';
+  report.launch = {
+    stripeLiveMode: key.startsWith('sk_live') || key.startsWith('rk_live') ? '✓ live keys' : '⚠ test keys — no real card will be charged',
+    stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET ? '✓ set (must be the live endpoint\'s secret once keys are live)' : '✗ missing — payments will never be marked paid',
+    emailSender: !process.env.EMAIL_FROM || /resend\.dev$/i.test(process.env.EMAIL_FROM)
+      ? '⚠ not on a verified domain — families will not receive email'
+      : `✓ ${process.env.EMAIL_FROM}`,
+    frontendUrl: /^https:\/\//.test(process.env.FRONTEND_URL || '') ? `✓ ${process.env.FRONTEND_URL}` : '⚠ FRONTEND_URL is not an https URL — links in emails will be wrong',
+  };
 
   const problems = [
     ...Object.values(report.env), ...Object.values(report.database),

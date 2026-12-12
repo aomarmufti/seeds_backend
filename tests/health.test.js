@@ -37,3 +37,45 @@ test('health stats flags no recent webhook activity', async () => {
   assert.equal(res.statusCode, 200);
   assert.match(res.body.stats.stripeWebhooksReceivedLast7Days, /none received/);
 });
+
+test('health reports whether the deployment can take real money', async () => {
+  const saved = { ...process.env };
+  process.env.STRIPE_SECRET_KEY = '';
+  process.env.STRIPE_WEBHOOK_SECRET = '';
+  process.env.EMAIL_FROM = 'onboarding@resend.dev';
+  process.env.FRONTEND_URL = 'http://localhost:3000';
+  try {
+    const handler = loadWithMocks('api/health.js', { db: { dbGet: async () => [] } });
+    const res = makeRes();
+    await handler({}, res);
+    assert.match(res.body.launch.stripeLiveMode, /test keys/);
+    assert.match(res.body.launch.stripeWebhookSecret, /missing/);
+    assert.match(res.body.launch.emailSender, /not on a verified domain/);
+    assert.match(res.body.launch.frontendUrl, /not an https URL/);
+    assert.equal(res.body.env.STRIPE_WEBHOOK_SECRET, '✗ MISSING');
+    assert.ok(!('STRIPE_PUBLISHABLE_KEY' in res.body.env), 'the backend never reads the publishable key');
+  } finally {
+    process.env = saved;
+  }
+});
+
+test('health recognises live Stripe keys', async () => {
+  const saved = { ...process.env };
+  process.env.STRIPE_SECRET_KEY = 'sk_live_x';
+  try {
+    const handler = loadWithMocks('api/health.js', { db: { dbGet: async () => [] } });
+    // health.js requires stripe lazily; stand it in so the test never
+    // reaches Stripe's servers with a fake key.
+    const stripePath = require.resolve('stripe');
+    require.cache[stripePath] = {
+      id: stripePath, filename: stripePath, loaded: true,
+      exports: () => ({ accounts: { retrieve: async () => ({ id: 'acct_1' }), list: async () => ({}) } }),
+    };
+    const res = makeRes();
+    await handler({}, res);
+    assert.match(res.body.launch.stripeLiveMode, /live keys/);
+    assert.equal(res.body.stripe.mode, 'LIVE');
+  } finally {
+    process.env = saved;
+  }
+});
