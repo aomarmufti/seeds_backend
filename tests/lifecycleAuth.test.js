@@ -605,3 +605,58 @@ test('resource=progress-history resolves the caller\'s own student when no stude
   await handler({ method: 'GET', query: { resource: 'progress-history' } }, res);
   assert.equal(res.statusCode, 200);
 });
+
+// A trial booked inside an enrolment used to be charged at the enrolment's
+// hourly rate, because the rate took precedence over the trial's £0.
+function enrolmentLessonHandler(enrolment, sink) {
+  return loadWithMocks('api/lifecycle.js', {
+    auth: { requireAuth: async () => tutorCaller },
+    db: {
+      dbGet: async (path) => {
+        if (path.startsWith('/enrolments?id=eq.')) return [enrolment];
+        if (path.startsWith('/profiles?id=eq.')) return [{ tutor_id: 'tutor-1', tutor_name: 'Azeem Omar-Mufti' }];
+        if (path.startsWith('/tutors?id=eq.')) return [{ name: 'Azeem Omar-Mufti' }];
+        return [];
+      },
+      dbPost: async (path, body) => { if (path === '/bookings') sink.push(body); return { id: 'b1', ...body }; },
+    },
+  });
+}
+
+test('resource=lessons never charges for a trial, whatever the enrolment rate', async () => {
+  const posted = [];
+  const handler = enrolmentLessonHandler(
+    { id: 'enrol-1', student_id: 'student-1', tutor_id: 'tutor-1', subject: 'Maths', level: 'GCSE', rate_pence: 4000, status: 'active' },
+    posted,
+  );
+  const res = makeRes();
+  await handler({ method: 'POST', query: { resource: 'lessons' }, body: { enrolmentId: 'enrol-1', lessonType: 'trial', startTime: new Date().toISOString() } }, res);
+  assert.equal(res.statusCode, 201);
+  assert.equal(posted[0].fee_pence, 0);
+  assert.equal(posted[0].payment_status, 'free');
+});
+
+test('resource=lessons takes the lesson type from the enrolment level, not the caller', async () => {
+  const posted = [];
+  const handler = enrolmentLessonHandler(
+    { id: 'enrol-1', student_id: 'student-1', tutor_id: 'tutor-1', subject: 'Maths', level: 'A-Level', rate_pence: null, status: 'active' },
+    posted,
+  );
+  const res = makeRes();
+  await handler({ method: 'POST', query: { resource: 'lessons' }, body: { enrolmentId: 'enrol-1', lessonType: 'gcse', startTime: new Date().toISOString() } }, res);
+  assert.equal(res.statusCode, 201);
+  assert.equal(posted[0].lesson_type, 'alevel');
+  assert.equal(posted[0].fee_pence, 4500, 'an A-Level enrolment with no set rate is priced as A-Level');
+});
+
+test('resource=lessons honours a zero (bursary) enrolment rate', async () => {
+  const posted = [];
+  const handler = enrolmentLessonHandler(
+    { id: 'enrol-1', student_id: 'student-1', tutor_id: 'tutor-1', subject: 'Maths', level: 'GCSE', rate_pence: 0, status: 'active' },
+    posted,
+  );
+  const res = makeRes();
+  await handler({ method: 'POST', query: { resource: 'lessons' }, body: { enrolmentId: 'enrol-1', startTime: new Date().toISOString() } }, res);
+  assert.equal(res.statusCode, 201);
+  assert.equal(posted[0].fee_pence, 0);
+});
